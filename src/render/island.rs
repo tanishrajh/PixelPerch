@@ -48,6 +48,26 @@ pub struct IslandVisual {
     hl: SpriteVisual,
     hl_geo: CompositionRoundedRectangleGeometry,
     hl_on: bool,
+    /// The hover highlight over the open island's content.
+    hv: SpriteVisual,
+    hv_geo: CompositionRoundedRectangleGeometry,
+    hv_on: bool,
+    /// The marker under the open tab; it glides from tab to tab.
+    ind: SpriteVisual,
+    ind_geo: CompositionRoundedRectangleGeometry,
+    ind_on: bool,
+    /// The thin scrollbar over a scrolling tab.
+    bar: SpriteVisual,
+    bar_geo: CompositionRoundedRectangleGeometry,
+    /// The open tab's page. Two layers: a page comes in on one while the
+    /// last one leaves on the other (`swap_stage`). The tab row is drawn on
+    /// `content` and stays still.
+    stage: ContainerVisual,
+    layers: [SpriteVisual; 2],
+    stage_surfaces: [CompositionDrawingSurface; 2],
+    /// The layer that is drawn on now.
+    cur: usize,
+    stage_on: bool,
     surface: CompositionDrawingSurface,
     /// Equaliser bars shown on the closed island while music plays; animated
     /// by the compositor so the app does no per-frame work.
@@ -111,7 +131,7 @@ fn at_once3(c: &Compositor, v: Vector3) -> Result<Vector3KeyFrameAnimation> {
 
 /// A spring's period, `pace` times the usual.
 fn period(pace: f32) -> TimeSpan {
-    TimeSpan { duration: (SPRING_PERIOD_100NS as f32 * pace) as i64 }
+    TimeSpan { duration: ((SPRING_PERIOD_100NS as f32 * pace * super::motion::factor()) as i64).max(10_000) }
 }
 
 fn spring2(c: &windows::UI::Composition::Compositor, pace: f32, v: Vector2) -> Result<windows::UI::Composition::SpringVector2NaturalMotionAnimation> {
@@ -133,8 +153,64 @@ fn spring3(c: &windows::UI::Composition::Compositor, pace: f32, v: Vector3) -> R
 fn fade(c: &windows::UI::Composition::Compositor, pace: f32, to: f32, ms: i64) -> Result<windows::UI::Composition::ScalarKeyFrameAnimation> {
     let a = c.CreateScalarKeyFrameAnimation()?;
     a.InsertKeyFrame(1.0, to)?;
-    a.SetDuration(TimeSpan { duration: (ms as f32 * pace) as i64 * 10_000 })?;
+    a.SetDuration(TimeSpan { duration: super::motion::ticks(ms, pace) })?;
     Ok(a)
+}
+
+/// A spring that settles without overshooting, for things that glide (a
+/// highlight): `damping` 1 is critical.
+fn glide2(c: &Compositor, pace: f32, v: Vector2) -> Result<windows::UI::Composition::SpringVector2NaturalMotionAnimation> {
+    let a = spring2(c, pace, v)?;
+    a.SetDampingRatio(1.0)?;
+    Ok(a)
+}
+
+fn glide3(c: &Compositor, pace: f32, v: Vector3) -> Result<windows::UI::Composition::SpringVector3NaturalMotionAnimation> {
+    let a = spring3(c, pace, v)?;
+    a.SetDampingRatio(1.0)?;
+    Ok(a)
+}
+
+/// Shows, moves or hides a highlight sprite: it fades in where it first
+/// appears, glides from place to place after that, and fades out on `None`.
+/// `peak` is its opacity when shown.
+#[allow(clippy::too_many_arguments)]
+fn glide_highlight(
+    c: &Compositor,
+    pace: f32,
+    sprite: &SpriteVisual,
+    geo: &CompositionRoundedRectangleGeometry,
+    on: &mut bool,
+    r: Option<crate::layout::RectF>,
+    radius: f32,
+    col: Rgba,
+    peak: f32,
+) -> Result<()> {
+    let opacity = HSTRING::from("Opacity");
+    let Some(r) = r else {
+        if *on {
+            *on = false;
+            sprite.StartAnimation(&opacity, &fade(c, pace, 0.0, super::motion::BASE_MS)?)?;
+        }
+        return Ok(());
+    };
+    sprite.SetBrush(&c.CreateColorBrushWithColor(color(col))?)?;
+    geo.SetCornerRadius(Vector2 { x: radius, y: radius })?;
+    let off = Vector3 { x: r.x, y: r.y, z: 0.0 };
+    let size = Vector2 { x: r.w, y: r.h };
+    if *on {
+        sprite.StartAnimation(&HSTRING::from("Offset"), &glide3(c, pace, off)?)?;
+        sprite.StartAnimation(&HSTRING::from("Size"), &glide2(c, pace, size)?)?;
+        sprite.StartAnimation(&opacity, &fade(c, pace, peak, super::motion::FAST_MS)?)?;
+    } else {
+        sprite.SetOffset(off)?;
+        sprite.SetSize(size)?;
+        sprite.StartAnimation(&HSTRING::from("Offset"), &at_once3(c, off)?)?;
+        sprite.StartAnimation(&HSTRING::from("Size"), &at_once2(c, size)?)?;
+        sprite.StartAnimation(&opacity, &fade(c, pace, peak, super::motion::FAST_MS)?)?;
+        *on = true;
+    }
+    Ok(())
 }
 
 impl IslandVisual {
@@ -179,11 +255,46 @@ impl IslandVisual {
         follow.SetReferenceParameter(&HSTRING::from("hl"), &hl)?;
         hl_geo.StartAnimation(&HSTRING::from("Size"), &follow)?;
         hl_layer.Children()?.InsertAtTop(&hl)?;
+        // The same for the highlight that sits over the content.
+        let over = c.CreateContainerVisual()?;
+        let hv = c.CreateSpriteVisual()?;
+        hv.SetOpacity(0.0)?;
+        let hv_geo = c.CreateRoundedRectangleGeometry()?;
+        hv.SetClip(&c.CreateGeometricClipWithGeometry(&hv_geo)?)?;
+        let follow_hv = c.CreateExpressionAnimationWithExpression(&HSTRING::from("hv.Size"))?;
+        follow_hv.SetReferenceParameter(&HSTRING::from("hv"), &hv)?;
+        hv_geo.StartAnimation(&HSTRING::from("Size"), &follow_hv)?;
+        over.Children()?.InsertAtTop(&hv)?;
+        let ind = c.CreateSpriteVisual()?;
+        ind.SetOpacity(0.0)?;
+        let ind_geo = c.CreateRoundedRectangleGeometry()?;
+        ind.SetClip(&c.CreateGeometricClipWithGeometry(&ind_geo)?)?;
+        let follow_ind = c.CreateExpressionAnimationWithExpression(&HSTRING::from("ind.Size"))?;
+        follow_ind.SetReferenceParameter(&HSTRING::from("ind"), &ind)?;
+        ind_geo.StartAnimation(&HSTRING::from("Size"), &follow_ind)?;
+        over.Children()?.InsertAtBottom(&ind)?;
+        let bar = c.CreateSpriteVisual()?;
+        bar.SetOpacity(0.0)?;
+        let bar_geo = c.CreateRoundedRectangleGeometry()?;
+        bar.SetClip(&c.CreateGeometricClipWithGeometry(&bar_geo)?)?;
+        let follow_bar = c.CreateExpressionAnimationWithExpression(&HSTRING::from("bar.Size"))?;
+        follow_bar.SetReferenceParameter(&HSTRING::from("bar"), &bar)?;
+        bar_geo.StartAnimation(&HSTRING::from("Size"), &follow_bar)?;
+        over.Children()?.InsertAtBottom(&bar)?;
+        // The pages of the tabs, between the tab row and the highlight.
+        let stage = c.CreateContainerVisual()?;
+        let layers = [c.CreateSpriteVisual()?, c.CreateSpriteVisual()?];
+        layers[1].SetOpacity(0.0)?;
+        stage.Children()?.InsertAtTop(&layers[0])?;
+        stage.Children()?.InsertAtTop(&layers[1])?;
+        stage.SetIsVisible(false)?;
         let kids = island.Children()?;
         kids.InsertAtTop(&backdrop)?;
         kids.InsertAtTop(&tint)?;
         kids.InsertAtTop(&hl_layer)?;
         kids.InsertAtTop(&content)?;
+        kids.InsertAtTop(&stage)?;
+        kids.InsertAtTop(&over)?;
         let bars = c.CreateContainerVisual()?;
         bars.SetIsVisible(false)?;
         kids.InsertAtTop(&bars)?;
@@ -205,6 +316,15 @@ impl IslandVisual {
         pin.SetReferenceParameter(&HSTRING::from("anchor"), &anchor)?;
         content.StartAnimation(&HSTRING::from("Offset"), &pin)?;
         hl_layer.StartAnimation(&HSTRING::from("Offset"), &pin)?;
+        over.StartAnimation(&HSTRING::from("Offset"), &pin)?;
+        stage.StartAnimation(&HSTRING::from("Offset"), &pin)?;
+        // Pages and markers fade with the content when the island closes.
+        for v in [&stage.cast::<windows::UI::Composition::Visual>()?, &over.cast::<windows::UI::Composition::Visual>()?] {
+            let same = c.CreateExpressionAnimationWithExpression(&HSTRING::from("content.Opacity"))?;
+            same.SetReferenceParameter(&HSTRING::from("content"), &content)?;
+            v.StartAnimation(&HSTRING::from("Opacity"), &same)?;
+        }
+        let stage_surfaces = [dev.create_surface(1.0, 1.0)?, dev.create_surface(1.0, 1.0)?];
 
         Ok(Self {
             _target: target,
@@ -217,6 +337,19 @@ impl IslandVisual {
             hl,
             hl_geo,
             hl_on: false,
+            hv,
+            hv_geo,
+            hv_on: false,
+            ind,
+            ind_geo,
+            ind_on: false,
+            bar,
+            bar_geo,
+            stage,
+            layers,
+            stage_surfaces,
+            cur: 0,
+            stage_on: false,
             surface,
             bars,
             bar_sprites: Vec::new(),
@@ -343,30 +476,15 @@ impl IslandVisual {
     /// gliding there with the island's spring if it is already showing;
     /// `None` fades it out.
     pub fn set_highlight(&mut self, r: Option<crate::layout::RectF>, radius: f32, col: Rgba) -> Result<()> {
-        let c = &self.dev_compositor;
-        let Some(r) = r else {
-            if self.hl_on {
-                self.hl_on = false;
-                self.hl.StartAnimation(&HSTRING::from("Opacity"), &fade(c, self.pace, 0.0, HIGHLIGHT_FADE_MS)?)?;
-            }
-            return Ok(());
-        };
-        self.hl.SetBrush(&c.CreateColorBrushWithColor(color(col))?)?;
-        self.hl_geo.SetCornerRadius(Vector2 { x: radius, y: radius })?;
-        let off = Vector3 { x: r.x, y: r.y, z: 0.0 };
-        let size = Vector2 { x: r.w, y: r.h };
-        if self.hl_on {
-            self.hl.StartAnimation(&HSTRING::from("Offset"), &spring3(c, self.pace, off)?)?;
-            self.hl.StartAnimation(&HSTRING::from("Size"), &spring2(c, self.pace, size)?)?;
-        } else {
-            self.hl.SetOffset(off)?;
-            self.hl.SetSize(size)?;
-            self.hl.StartAnimation(&HSTRING::from("Offset"), &at_once3(c, off)?)?;
-            self.hl.StartAnimation(&HSTRING::from("Size"), &at_once2(c, size)?)?;
-            self.hl.StartAnimation(&HSTRING::from("Opacity"), &fade(c, self.pace, 1.0, HIGHLIGHT_FADE_MS)?)?;
-            self.hl_on = true;
-        }
-        Ok(())
+        glide_highlight(&self.dev_compositor, self.pace, &self.hl, &self.hl_geo, &mut self.hl_on, r, radius, col, 1.0)
+    }
+
+    /// The soft highlight over the open island's content, under the pointer
+    /// (physical px, from the content's corner). `strength` is how bright it
+    /// is, 0 to 1: lower for hovering, full while pressed. It fades in where
+    /// it first shows, glides after that, and fades out on `None`.
+    pub fn set_hover(&mut self, r: Option<crate::layout::RectF>, radius: f32, col: Rgba, strength: f32) -> Result<()> {
+        glide_highlight(&self.dev_compositor, self.pace, &self.hv, &self.hv_geo, &mut self.hv_on, r, radius, col, strength)
     }
 
     /// Springs the whole visual to `by` px from its place, fading to
@@ -419,7 +537,7 @@ impl IslandVisual {
     pub fn fade_content(&self, to: f32, duration_ms: i64, delay_ms: i64) -> Result<()> {
         let a = self.dev_compositor.CreateScalarKeyFrameAnimation()?;
         a.InsertKeyFrame(1.0, to)?;
-        a.SetDuration(TimeSpan { duration: duration_ms * 10_000 })?;
+        a.SetDuration(TimeSpan { duration: super::motion::ticks(duration_ms, 1.0) })?;
         a.SetDelayTime(TimeSpan { duration: delay_ms * 10_000 })?;
         self.content.StartAnimation(&HSTRING::from("Opacity"), &a)
     }
@@ -474,7 +592,149 @@ impl IslandVisual {
         brush.SetHorizontalAlignmentRatio(0.0)?;
         brush.SetVerticalAlignmentRatio(0.0)?;
         self.content.SetBrush(&brush)?;
-        self.content.SetSize(Vector2 { x: w, y: h })
+        self.content.SetSize(Vector2 { x: w, y: h })?;
+        for i in 0..2 {
+            self.stage_surfaces[i] = dev.create_surface(w, h)?;
+            let b = self.dev_compositor.CreateSurfaceBrushWithSurface(&self.stage_surfaces[i])?;
+            b.SetStretch(CompositionStretch::None)?;
+            b.SetHorizontalAlignmentRatio(0.0)?;
+            b.SetVerticalAlignmentRatio(0.0)?;
+            self.layers[i].SetBrush(&b)?;
+            self.layers[i].SetSize(Vector2 { x: w, y: h })?;
+        }
+        Ok(())
+    }
+
+    /// The page being drawn on now.
+    pub fn stage_surface(&self) -> &CompositionDrawingSurface {
+        &self.stage_surfaces[self.cur]
+    }
+
+    /// Shows the pages (the open island) or hides them. Hidden pages are
+    /// never drawn on, so the first thing shown is a fresh page.
+    pub fn set_stage_visible(&mut self, on: bool) -> Result<()> {
+        if self.stage_on == on {
+            return Ok(());
+        }
+        self.stage_on = on;
+        self.stage.SetIsVisible(on)
+    }
+
+    /// Starts a page change: the layer that was shown leaves and the other
+    /// one, to be drawn on now, comes in. `from` is how far (px) the new page
+    /// starts to the right of its place; negative starts it to the left.
+    /// The old page goes the other way a little, and quicker. Nothing waits
+    /// for an earlier change: it carries on from where it is.
+    pub fn swap_stage(&mut self, from: f32) -> Result<()> {
+        let c = &self.dev_compositor;
+        let (old, new) = (&self.layers[self.cur], &self.layers[1 - self.cur]);
+        self.cur = 1 - self.cur;
+        let ms = super::motion::ticks(super::motion::SLOW_MS, self.pace);
+        let quick = super::motion::ticks(super::motion::FAST_MS, self.pace);
+        let base = super::motion::ticks(super::motion::BASE_MS, self.pace);
+        let ease_in = c.CreateCubicBezierEasingFunction(Vector2 { x: 0.0, y: 0.0 }, Vector2 { x: 0.0, y: 1.0 })?;
+        let ease_out = c.CreateCubicBezierEasingFunction(Vector2 { x: 0.9, y: 0.1 }, Vector2 { x: 1.0, y: 0.2 })?;
+        let key3 = |v: Vector3, e: &windows::UI::Composition::CubicBezierEasingFunction, d: i64, start: Option<Vector3>| -> Result<Vector3KeyFrameAnimation> {
+            let a = c.CreateVector3KeyFrameAnimation()?;
+            if let Some(s) = start {
+                a.InsertKeyFrame(0.0, s)?;
+            }
+            a.InsertKeyFrameWithEasingFunction(1.0, v, e)?;
+            a.SetDuration(TimeSpan { duration: d })?;
+            Ok(a)
+        };
+        let key1 = |v: f32, e: &windows::UI::Composition::CubicBezierEasingFunction, d: i64, start: Option<f32>| -> Result<windows::UI::Composition::ScalarKeyFrameAnimation> {
+            let a = c.CreateScalarKeyFrameAnimation()?;
+            if let Some(s) = start {
+                a.InsertKeyFrame(0.0, s)?;
+            }
+            a.InsertKeyFrameWithEasingFunction(1.0, v, e)?;
+            a.SetDuration(TimeSpan { duration: d })?;
+            Ok(a)
+        };
+        let at = |x: f32| Vector3 { x, y: 0.0, z: 0.0 };
+        let (offset, opacity) = (HSTRING::from("Offset"), HSTRING::from("Opacity"));
+        // The new page rises over the old one.
+        new.StartAnimation(&offset, &key3(at(0.0), &ease_in, ms, Some(at(from)))?)?;
+        new.StartAnimation(&opacity, &key1(1.0, &ease_in, base, Some(0.0))?)?;
+        old.StartAnimation(&offset, &key3(at(-from * 0.5), &ease_out, quick * 2, None)?)?;
+        old.StartAnimation(&opacity, &key1(0.0, &ease_out, quick, None)?)?;
+        let _ = (&old, &new);
+        Ok(())
+    }
+
+    /// A click changed what the page shows: the new drawing fades in over the
+    /// old one, which then fades out. The old one stays whole until the new
+    /// one is, so what did not change never dims.
+    pub fn dissolve_stage(&mut self) -> Result<()> {
+        let c = &self.dev_compositor;
+        let (old, new) = (&self.layers[self.cur], &self.layers[1 - self.cur]);
+        self.cur = 1 - self.cur;
+        let half = super::motion::ticks(super::motion::BASE_MS, self.pace) / 2;
+        let (offset, opacity) = (HSTRING::from("Offset"), HSTRING::from("Opacity"));
+        let here = Vector3::default();
+        new.StartAnimation(&offset, &at_once3(c, here)?)?;
+        new.SetOffset(here)?;
+        let up = c.CreateScalarKeyFrameAnimation()?;
+        up.InsertKeyFrame(0.0, 0.0)?;
+        up.InsertKeyFrameWithEasingFunction(1.0, 1.0, &c.CreateCubicBezierEasingFunction(Vector2 { x: 0.0, y: 0.0 }, Vector2 { x: 0.0, y: 1.0 })?)?;
+        up.SetDuration(TimeSpan { duration: half })?;
+        new.StartAnimation(&opacity, &up)?;
+        let down = c.CreateScalarKeyFrameAnimation()?;
+        down.InsertKeyFrame(1.0, 0.0)?;
+        down.SetDelayTime(TimeSpan { duration: half })?;
+        down.SetDuration(TimeSpan { duration: half })?;
+        old.StartAnimation(&opacity, &down)
+    }
+
+    /// Holds the page `by` px off its place while a swipe goes on (no
+    /// animation: the fingers lead).
+    pub fn set_stage_offset(&self, by: f32) -> Result<()> {
+        let v = Vector3 { x: by, y: 0.0, z: 0.0 };
+        let l = &self.layers[self.cur];
+        l.SetOffset(v)?;
+        l.StartAnimation(&HSTRING::from("Offset"), &at_once3(&self.dev_compositor, v)?)
+    }
+
+    /// The swipe let go without changing tabs: the page glides home.
+    pub fn settle_stage(&self) -> Result<()> {
+        self.layers[self.cur].StartAnimation(&HSTRING::from("Offset"), &glide3(&self.dev_compositor, self.pace, Vector3::default())?)
+    }
+
+    /// Puts the scrollbar's thumb at `r` (physical px, from the content's
+    /// corner), or hides it. With `wake` it shows at once and fades out again
+    /// a moment later; without, it keeps what it is doing.
+    pub fn set_scrollbar(&self, r: Option<crate::layout::RectF>, radius: f32, col: Rgba, wake: bool) -> Result<()> {
+        let c = &self.dev_compositor;
+        let opacity = HSTRING::from("Opacity");
+        let Some(r) = r else {
+            return self.bar.StartAnimation(&opacity, &fade(c, self.pace, 0.0, super::motion::FAST_MS)?);
+        };
+        let off = Vector3 { x: r.x, y: r.y, z: 0.0 };
+        let size = Vector2 { x: r.w, y: r.h };
+        self.bar.SetBrush(&c.CreateColorBrushWithColor(color(col))?)?;
+        self.bar_geo.SetCornerRadius(Vector2 { x: radius, y: radius })?;
+        self.bar.SetOffset(off)?;
+        self.bar.SetSize(size)?;
+        self.bar.StartAnimation(&HSTRING::from("Offset"), &at_once3(c, off)?)?;
+        self.bar.StartAnimation(&HSTRING::from("Size"), &at_once2(c, size)?)?;
+        if wake {
+            // Fully there for a while, then gone.
+            let total = 1300 * 10_000;
+            let a = c.CreateScalarKeyFrameAnimation()?;
+            a.InsertKeyFrame(0.0, 1.0)?;
+            a.InsertKeyFrame(0.7, 1.0)?;
+            a.InsertKeyFrame(1.0, 0.0)?;
+            a.SetDuration(TimeSpan { duration: if super::motion::animations() { total } else { 10_000 * 600 } })?;
+            self.bar.StartAnimation(&opacity, &a)?;
+        }
+        Ok(())
+    }
+
+    /// Puts the marker under the open tab (physical px, from the content's
+    /// corner), gliding from the last one.
+    pub fn set_indicator(&mut self, r: Option<crate::layout::RectF>, radius: f32, col: Rgba) -> Result<()> {
+        glide_highlight(&self.dev_compositor, self.pace, &self.ind, &self.ind_geo, &mut self.ind_on, r, radius, col, 1.0)
     }
 
     pub fn content_surface(&self) -> &CompositionDrawingSurface {
